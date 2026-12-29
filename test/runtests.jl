@@ -7,6 +7,93 @@ using PopNow
         @test_throws ArgumentError PopNowClient("   ")
     end
 
+    @testset "Credentials stay out of client displays and validation failures" begin
+        key = "fixture-invalid"
+        @test !occursin(key, repr(PopNowClient(key)))
+        @test !occursin(key, sprint(show, MIME"text/plain"(), PopNowClient(key)))
+        @test_throws ArgumentError PopNowClient("$key\r\ninvalid")
+        @test_throws ArgumentError PopNowClient(key; timeout = Inf)
+        @test_throws ArgumentError PopNowClient(key; timeout = 0)
+        for url in ["/relative", "http://example.test", "http://127.example.test",
+                    "https://user:$key@example.test", "https://example.test?q=$key", "https://example.test/#$key"]
+            err = try
+                PopNowClient(key; base_url = url)
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test !occursin(key, sprint(showerror, err))
+        end
+    end
+
+    @testset "Prefix and query normalization, bearer header and timeout" begin
+        mock = (method, url, headers, body, timeout) -> begin
+            @test method == "GET"
+            @test url == "https://example.test/gateway/api/v1/jobs/recordInfo?taskId=a%2Bb%20%26%20c"
+            @test filter(h -> first(h) == "Authorization", headers) == ["Authorization" => "Bearer fixture-url"]
+            @test timeout == 2.5
+            return (200, """{"code":200,"data":{"state":"succeeded"}}""")
+        end
+        client = PopNowClient("  fixture-url  "; base_url = " https://example.test/gateway/// ",
+                             timeout = 2.5, transport = mock)
+        @test get_task(client, "a+b & c")["state"] == "succeeded"
+    end
+
+    @testset "HTTP and business errors redact response fields" begin
+        key = "fixture-rejection"
+        for status in [401, 200]
+            mock = (method, url, headers, body, timeout) -> begin
+                msg = Dict(headers)["Authorization"] * " rejected " * key
+                return (status, JSON.json(Dict(
+                    "code" => 401, "msg" => msg, "error" => Dict("message" => msg), "request_id" => "req-$key",
+                )))
+            end
+            client = PopNowClient(key; transport = mock)
+            err = try
+                get_usage(client)
+            catch e
+                e
+            end
+            @test err isa PopNowError
+            @test err.code == 401
+            @test err.status_code === (status == 200 ? nothing : status)
+            @test occursin("rejected", err.message)
+            @test startswith(err.request_id, "req-")
+            @test !occursin(key, sprint(showerror, err))
+            @test !occursin(key, repr(err))
+        end
+    end
+
+    @testset "No implicit retry on gateway or transport failure" begin
+        for status in [307, 503, 0]
+            calls = Ref(0)
+            mock = (method, url, headers, body, timeout) -> begin
+                calls[] += 1
+                auth = Dict(headers)["Authorization"]
+                status == 0 && error("failed with $auth")
+                return (status, "rejected $auth")
+            end
+            client = PopNowClient("fixture-send"; transport = mock)
+            err = try
+                create_task(client, "test", Dict(); idempotency_key = "fixed")
+            catch e
+                e
+            end
+            @test err isa PopNowError
+            @test err.status_code === (status == 0 ? nothing : status)
+            @test !occursin("fixture-send", sprint(showerror, err))
+            @test calls[] == 1
+        end
+    end
+
+    @testset "Expired polling budget never issues a request" begin
+        calls = Ref(0)
+        client = PopNowClient("fixture-poll"; base_url = "http://127.0.0.1:8000/",
+                              transport = (args...) -> (calls[] += 1))
+        @test_throws PopNowTimeoutError wait_for_task(client, "task"; timeout = 0)
+        @test calls[] == 0
+    end
+
     @testset "list_models and get_model" begin
         mock = (method, url, headers, body, timeout) -> begin
             hdrs = Dict(headers)

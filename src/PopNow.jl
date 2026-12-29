@@ -81,13 +81,18 @@ function _default_transport(
     timeout::Float64,
 )
     payload = isnothing(body) ? UInt8[] : Vector{UInt8}(codeunits(body))
+    # HTTP.jl 2 supports a deadline across the request. HTTP.jl 1 takes whole seconds.
+    limits = Base.pkgversion(HTTP) >= v"2" ?
+        (request_timeout = timeout,) : (readtimeout = ceil(Int, timeout),)
     resp = HTTP.request(
         method,
         url,
         headers,
         payload;
         status_exception = false,
-        readtimeout = ceil(Int, timeout),
+        redirect = false,
+        retry = false,
+        limits...,
     )
     return (Int(resp.status), String(resp.body))
 end
@@ -104,6 +109,11 @@ struct PopNowClient
     transport::Function
 end
 
+Base.show(io::IO, client::PopNowClient) = print(io, "PopNowClient(timeout=", client.timeout, ")")
+
+_redact(client::PopNowClient, value) = replace(string(value), client.api_key => "[REDACTED]")
+_safe_id(client::PopNowClient, value) = isnothing(value) ? nothing : _redact(client, value)
+
 function PopNowClient(
     api_key::AbstractString = get(ENV, "POPNOW_API_KEY", "");
     base_url::AbstractString = DEFAULT_BASE_URL,
@@ -112,8 +122,22 @@ function PopNowClient(
 )
     clean_key = strip(String(api_key))
     isempty(clean_key) && throw(ArgumentError("api_key must not be empty"))
+    all(c -> '!' <= c <= '~', clean_key) || throw(ArgumentError("invalid characters in api_key"))
+    isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be positive and finite"))
     clean_base = rstrip(strip(String(base_url)), '/')
-    isempty(clean_base) && throw(ArgumentError("base_url must not be empty"))
+    uri = try
+        HTTP.URI(clean_base)
+    catch
+        nothing
+    end
+    if isnothing(uri) || isempty(uri.host) || !isempty(uri.userinfo) || occursin(r"[?#\\\s]", clean_base)
+        throw(ArgumentError("invalid PopNow base_url"))
+    end
+    local_host = lowercase(uri.host) in ("localhost", "127.0.0.1", "::1", "[::1]")
+    scheme = lowercase(uri.scheme)
+    if scheme != "https" && !(scheme == "http" && local_host)
+        throw(ArgumentError("use HTTPS except for local loopback testing"))
+    end
     tf = isnothing(transport) ? _default_transport : transport
     return PopNowClient(clean_key, String(clean_base), Float64(timeout), tf)
 end
@@ -170,10 +194,21 @@ function _send_json(
     end
     append!(headers, extra_headers)
 
-    status, resp_body = client.transport(method, url, headers, payload, client.timeout)
+    result = try
+        client.transport(method, url, headers, payload, client.timeout)
+    catch err
+        err isa InterruptException && rethrow()
+        # Throw outside the catch so a nested transport error cannot print request headers.
+        if client.transport !== _default_transport && !occursin(client.api_key, sprint(showerror, err))
+            rethrow()
+        end
+        nothing
+    end
+    isnothing(result) && throw(PopNowError("PopNow request failed"))
+    status, resp_body = result
     parsed = _try_parse_json(resp_body)
 
-    if status >= 400
+    if !(200 <= status < 300)
         msg = "HTTP $status"
         code = nothing
         req_id = nothing
@@ -194,7 +229,7 @@ function _send_json(
         elseif !isempty(strip(resp_body))
             msg = strip(resp_body)
         end
-        throw(PopNowError(msg; status_code = status, code = code, request_id = isnothing(req_id) ? nothing : string(req_id)))
+        throw(PopNowError(_redact(client, msg); status_code = status, code = code, request_id = _safe_id(client, req_id)))
     end
 
     if isnothing(parsed) && !isempty(strip(resp_body))
@@ -219,7 +254,7 @@ function _request_native(
     req_id = get(envelope, "request_id", nothing)
     if raw_code isa Integer && Int(raw_code) != 200
         msg = string(get(envelope, "msg", "PopNow API error"))
-        throw(PopNowError(msg; code = Int(raw_code), request_id = isnothing(req_id) ? nothing : string(req_id)))
+        throw(PopNowError(_redact(client, msg); code = Int(raw_code), request_id = _safe_id(client, req_id)))
     end
     return get(envelope, "data", nothing)
 end
@@ -322,18 +357,18 @@ function wait_for_task(
     timeout::Real = 600.0,
 )
     deadline = time() + Float64(timeout)
-    while true
+    state = "unknown"
+    while time() < deadline
         record = get_task(client, task_id)
         state = record isa AbstractDict ? string(get(record, "state", "unknown")) : "unknown"
         if state in TERMINAL_TASK_STATES
             return record
         end
         remaining = deadline - time()
-        if remaining <= 0.0
-            throw(PopNowTimeoutError("Timed out waiting for task", String(task_id), state))
-        end
+        remaining <= 0.0 && break
         sleep(min(max(Float64(poll_interval), 0.001), remaining))
     end
+    throw(PopNowTimeoutError("Timed out waiting for task", _redact(client, task_id), _redact(client, state)))
 end
 
 """

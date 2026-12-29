@@ -17,3 +17,4 @@ Security fixes are released for the latest minor version of `PopNow.jl`.
 
 - Store `POPNOW_API_KEY` in environment variables or a secret manager rather than committing it to source files or notebooks.
 - Do not log `Authorization` headers or temporary presigned asset URLs returned by the API.
+- Use HTTPS except for local loopback tests. The default transport disables redirects and automatic retries so task submissions are not replayed.
